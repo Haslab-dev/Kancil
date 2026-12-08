@@ -1,0 +1,20 @@
+# Model weights & binaries
+models/
+*.safetensors
+*.bin
+*.bin.tmp
+
+# Build artifacts
+engine
+*.o
+*.dSYM/
+*.metallib
+
+# Python cache
+__pycache__/
+*.pyc
+.venv/
+
+# OS & workspace metadata
+.DS_Store
+.forge/
