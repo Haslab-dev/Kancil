@@ -348,17 +348,18 @@ kernel void fused_swiglu_q4_gemv(
     }
 }
 
-// SwiGLU elementwise activation: gate_up is [2 * FFN_DIM], writes silu(gate) * up -> out[FFN_DIM]
+// SwiGLU elementwise activation (vectorized half4): gate_up is [2 * FFN_DIM], writes silu(gate) * up -> out[FFN_DIM]
 kernel void swiglu_act(
-    device const half* gate_up [[buffer(0)]],
-    device half*       out     [[buffer(1)]],
-    uint               gid     [[thread_position_in_grid]]
+    device const half4* gate_up [[buffer(0)]],
+    device half4*       out     [[buffer(1)]],
+    uint                gid     [[thread_position_in_grid]]
 ) {
-    if (gid >= FFN_DIM) return;
-    float g = float(gate_up[gid]);
-    float u = float(gate_up[FFN_DIM + gid]);
-    float silu_g = g / (1.0f + exp(-g));
-    out[gid] = half(silu_g * u);
+    const uint n4 = FFN_DIM >> 2;
+    if (gid >= n4) return;
+    float4 g = float4(gate_up[gid]);
+    float4 u = float4(gate_up[n4 + gid]);
+    float4 silu_g = g / (1.0f + exp(-g));
+    out[gid] = half4(silu_g * u);
 }
 
 // Residual vector add: dst[i] += src[i]

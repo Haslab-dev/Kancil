@@ -15,7 +15,7 @@ Zero-dependency C++ / Objective-C++ and Metal Shading Language (MSL) inference e
   - Concatenates shared-input projections (`[in_proj_qkv; in_proj_z]`, `[in_proj_a; in_proj_b]`, `[q_proj; k_proj; v_proj]`, `[gate_proj; up_proj]`).
   - Quantizes linear weights and tied `embed_tokens` to Q4_0 SoA (8 nibbles per `uint32_t` with contiguous `fp16` scale per 32 weights) and keeps RMSNorms, `conv1d`, `in_proj_a/b` (FP16) and `A_log`/`dt_bias` (FP32) unquantized, aligned to 128-byte boundaries.
 - **Zero-Allocation Single-Encoder Decode** ([`src/main.mm`](../src/main.mm)):
-  - `mmap()`s `models/qwen3.5-4b/model.bin` into a shared `MTLBuffer` via `newBufferWithBytesNoCopy:`, pre-allocates all DeltaNet states, 4K FP16 KV cache, and scratch buffers once at startup, encodes all 32 layers + tied LM head + GPU argmax/top-p sampling into one `MTLComputeCommandEncoder` and one `commit()`, and reads back only 4 bytes (`int32_t` token ID).
+  - `mmap()`s `models/qwen3.5-4b/model.bin` into a shared `MTLBuffer` via `newBufferWithBytesNoCopy:`, pins memory with `MADV_WILLNEED` + `mlock()` and attaches allocations to an `MTLResidencySet` (macOS 15+ via dynamic Objective-C runtime lookup), pre-allocates all DeltaNet states, 4K FP16 KV cache, and scratch buffers once at startup, encodes all 32 layers + tied LM head + GPU argmax/top-p sampling into one `MTLComputeCommandEncoder` and one `commit()`, and reads back only 4 bytes (`int32_t` token ID).
   - Compiles `.metal` shaders at runtime via `newLibraryWithSource:` (no Xcode `xcrun metal` toolchain required).
 
 ## Key Files
@@ -25,7 +25,7 @@ Zero-dependency C++ / Objective-C++ and Metal Shading Language (MSL) inference e
 | [`src/config.h`](../src/config.h) | Shared C++ / MSL model constants and 128B-aligned `model.bin` descriptors |
 | [`src/main.mm`](../src/main.mm) | Metal host, zero-copy `mmap` loader, prefill/decode orchestrator, CLI & benchmarks |
 | [`src/tokenizer.h`](../src/tokenizer.h), [`src/tokenizer.cpp`](../src/tokenizer.cpp) | Dependency-free C++17 BPE tokenizer (`tokenizer.json`) + Qwen3.5 chat template |
-| [`src/shaders/gemv_fused.metal`](../src/shaders/gemv_fused.metal) | `q4_gemv_8t/16t/32t`, `fused_swiglu_q4_gemv`, `rmsnorm_f16`, `fp16_gemv_64`, `embed_q4_lookup` |
+| [`src/shaders/gemv_fused.metal`](../src/shaders/gemv_fused.metal) | `q4_gemv_8t` (active decode GEMV), `half4` `swiglu_act`, `rmsnorm_f16`, `fp16_gemv_64`, `embed_q4_lookup` |
 | [`src/shaders/deltanet.metal`](../src/shaders/deltanet.metal) | `fused_gated_deltanet_step` (decode) + `deltanet_conv1d_silu_prefill` / `deltanet_recurrence_prefill` |
 | [`src/shaders/attention.metal`](../src/shaders/attention.metal) | `attn_qk_norm_rope_kv_append`, `fused_gated_attention_decode`, split-KV decode (`kv_len >= 128`), prefill kernels |
 | [`src/shaders/lm_head.metal`](../src/shaders/lm_head.metal) | 2-stage GPU `logits_argmax_p1` / `logits_argmax_p2` (greedy & top-p) |

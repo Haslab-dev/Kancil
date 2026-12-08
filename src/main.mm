@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
 
 #include <algorithm>
 #include <chrono>
@@ -246,8 +247,12 @@ struct QwenEngine {
     size_t total_gpu_bytes = 0;
     uint32_t cur_pos = 0;
     double last_gpu_ms = 0.0;
+    id residency_set = nil;
 
     ~QwenEngine() {
+        if (residency_set && [queue respondsToSelector:NSSelectorFromString(@"removeResidencySet:")]) {
+            ((void(*)(id, SEL, id))objc_msgSend)(queue, NSSelectorFromString(@"removeResidencySet:"), residency_set);
+        }
         if (mmap_ptr && mmap_ptr != MAP_FAILED) {
             munmap(mmap_ptr, mmap_len);
         }
@@ -351,6 +356,32 @@ struct QwenEngine {
         out_tok_buf     = alloc_buf(sizeof(int32_t));
         prefill_toks_buf= alloc_buf((size_t)PREFILL_CHUNK * sizeof(int32_t));
 
+        // Pin weights and scratch buffers in a Metal Residency Set (macOS 15+)
+        // to eliminate per-command-buffer residency checks and GPU page-table stalls.
+        Class rdesc_cls = NSClassFromString(@"MTLResidencySetDescriptor");
+        SEL new_rset_sel = NSSelectorFromString(@"newResidencySetWithDescriptor:error:");
+        if (rdesc_cls && [device respondsToSelector:new_rset_sel]) {
+            NSError* rerr = nil;
+            id rdesc = [rdesc_cls new];
+            ((void(*)(id, SEL, NSUInteger))objc_msgSend)(rdesc, NSSelectorFromString(@"setInitialCapacity:"), 24);
+            residency_set = ((id(*)(id, SEL, id, NSError**))objc_msgSend)(device, new_rset_sel, rdesc, &rerr);
+            if (residency_set) {
+                SEL add_sel = NSSelectorFromString(@"addAllocation:");
+                id<MTLBuffer> bufs[] = {
+                    weights_buf, dn_conv_state, dn_rec_state, k_cache, v_cache,
+                    hidden_buf, norm_buf, proj_buf, ab_buf, attn_in_buf, ffn_act_buf,
+                    res_tmp_buf, attn_partials, logits_buf, part_val_buf, part_idx_buf,
+                    out_tok_buf, prefill_toks_buf
+                };
+                for (id<MTLBuffer> b : bufs) {
+                    if (b) ((void(*)(id, SEL, id))objc_msgSend)(residency_set, add_sel, b);
+                }
+                ((void(*)(id, SEL))objc_msgSend)(residency_set, NSSelectorFromString(@"commit"));
+                ((void(*)(id, SEL))objc_msgSend)(residency_set, NSSelectorFromString(@"requestResidency"));
+                ((void(*)(id, SEL, id))objc_msgSend)(queue, NSSelectorFromString(@"addResidencySet:"), residency_set);
+            }
+        }
+
         reset_state();
         return true;
     }
@@ -365,17 +396,8 @@ struct QwenEngine {
                         id<MTLBuffer> x, uint64_t x_off, id<MTLBuffer> y, uint64_t y_off) const {
         const uint32_t M = w.rows;
         const uint32_t K = w.cols;
-        uint32_t rows_per_tg = 8;
-        if (M < 4096 && K >= 9216) {
-            [enc setComputePipelineState:pso_gemv_32t];
-            rows_per_tg = 2;
-        } else if (M < 4096 && K >= 4096) {
-            [enc setComputePipelineState:pso_gemv_16t];
-            rows_per_tg = 4;
-        } else {
-            [enc setComputePipelineState:pso_gemv_8t];
-            rows_per_tg = 8;
-        }
+        const uint32_t rows_per_tg = 8;
+        [enc setComputePipelineState:pso_gemv_8t];
         [enc setBuffer:weights_buf offset:w.q_offset atIndex:0];
         [enc setBuffer:weights_buf offset:w.s_offset atIndex:1];
         [enc setBuffer:x offset:x_off atIndex:2];
@@ -384,6 +406,16 @@ struct QwenEngine {
         [enc setBytes:&K length:sizeof(K) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake((M + rows_per_tg - 1) / rows_per_tg, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+
+    // Encode combined [2*FFN_DIM, HIDDEN_DIM] = [18432, 2560] gate+up GEMV via q4_gemv_8t (~60 GB/s),
+    // then run elementwise SwiGLU activation into ffn_act_buf.
+    void encode_ffn_gate_up(id<MTLComputeCommandEncoder> enc, const Q4TensorDesc& gate_up) const {
+        encode_q4_gemv(enc, gate_up, norm_buf, 0, proj_buf, 0);
+        [enc setComputePipelineState:pso_swiglu];
+        [enc setBuffer:proj_buf offset:0 atIndex:0];
+        [enc setBuffer:ffn_act_buf offset:0 atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake((FFN_DIM / 4) / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     void encode_q4_gemm(id<MTLComputeCommandEncoder> enc, const Q4TensorDesc& w,
@@ -524,19 +556,8 @@ struct QwenEngine {
             [enc setBytes:&np_post length:sizeof(np_post) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            // 4. Fused SwiGLU + Gate/Up Q4 GEMV -> ffn_act_buf -> Down Q4 GEMV
-            {
-                const uint32_t M_ffn = FFN_DIM;
-                const uint32_t K_ffn = HIDDEN_DIM;
-                [enc setComputePipelineState:pso_fused_swiglu_gemv];
-                [enc setBuffer:weights_buf offset:lw.mlp_gate_up.q_offset atIndex:0];
-                [enc setBuffer:weights_buf offset:lw.mlp_gate_up.s_offset atIndex:1];
-                [enc setBuffer:norm_buf offset:0 atIndex:2];
-                [enc setBuffer:ffn_act_buf offset:0 atIndex:3];
-                [enc setBytes:&M_ffn length:sizeof(M_ffn) atIndex:4];
-                [enc setBytes:&K_ffn length:sizeof(K_ffn) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(FFN_DIM / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            }
+            // 4. Split Gate/Up Q4 GEMV + SwiGLU -> ffn_act_buf -> Down Q4 GEMV
+            encode_ffn_gate_up(enc, lw.mlp_gate_up);
 
             encode_q4_gemv(enc, lw.mlp_down, ffn_act_buf, 0, res_tmp_buf, 0);
         }
@@ -885,25 +906,20 @@ int main(int argc, char** argv) {
                         [enc setBytes:&abM length:4 atIndex:3]; [enc setBytes:&abK length:4 atIndex:4];
                         [enc dispatchThreadgroups:MTLSizeMake(abM,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
                     });
-                    t_dn_conv += time_cb(^(id<MTLComputeCommandEncoder> enc) {
-                        [enc setComputePipelineState:engine.pso_dn_conv_decode];
-                        [enc setBuffer:engine.proj_buf offset:0 atIndex:0];
-                        [enc setBuffer:engine.dn_conv_state offset:conv_off atIndex:1];
-                        [enc setBuffer:engine.weights_buf offset:lw.dn_conv1d.offset atIndex:2];
-                        [enc dispatchThreadgroups:MTLSizeMake(DN_QKV_DIM/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-                    });
                     t_dn_rec += time_cb(^(id<MTLComputeCommandEncoder> enc) {
                         DeltaNetParams dp{l, lw.attn_idx, RMS_NORM_EPS};
-                        [enc setComputePipelineState:engine.pso_dn_rec_decode];
+                        [enc setComputePipelineState:engine.pso_dn_fused_decode];
                         [enc setBuffer:engine.proj_buf offset:0 atIndex:0];
                         [enc setBuffer:engine.ab_buf offset:0 atIndex:1];
-                        [enc setBuffer:engine.weights_buf offset:lw.dn_A_log.offset atIndex:2];
-                        [enc setBuffer:engine.weights_buf offset:lw.dn_dt_bias.offset atIndex:3];
-                        [enc setBuffer:engine.weights_buf offset:lw.dn_norm.offset atIndex:4];
-                        [enc setBuffer:engine.dn_rec_state offset:rec_off atIndex:5];
-                        [enc setBuffer:engine.attn_in_buf offset:0 atIndex:6];
-                        [enc setBytes:&dp length:sizeof(dp) atIndex:7];
-                        [enc dispatchThreadgroups:MTLSizeMake(DN_NUM_V_HEADS,1,1) threadsPerThreadgroup:MTLSizeMake(DN_HEAD_DIM,1,1)];
+                        [enc setBuffer:engine.dn_conv_state offset:conv_off atIndex:2];
+                        [enc setBuffer:engine.weights_buf offset:lw.dn_conv1d.offset atIndex:3];
+                        [enc setBuffer:engine.weights_buf offset:lw.dn_A_log.offset atIndex:4];
+                        [enc setBuffer:engine.weights_buf offset:lw.dn_dt_bias.offset atIndex:5];
+                        [enc setBuffer:engine.weights_buf offset:lw.dn_norm.offset atIndex:6];
+                        [enc setBuffer:engine.dn_rec_state offset:rec_off atIndex:7];
+                        [enc setBuffer:engine.attn_in_buf offset:0 atIndex:8];
+                        [enc setBytes:&dp length:sizeof(dp) atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake(DN_NUM_K_HEADS,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
                     });
                     t_dn_out += time_cb(^(id<MTLComputeCommandEncoder> enc) { engine.encode_q4_gemv(enc, lw.dn_out_proj, engine.attn_in_buf, 0, engine.res_tmp_buf, 0); });
                 } else {
@@ -942,13 +958,7 @@ int main(int argc, char** argv) {
                     [enc setBytes:&np length:sizeof(np) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
                 });
-                t_ffn_gu += time_cb(^(id<MTLComputeCommandEncoder> enc) { engine.encode_q4_gemv(enc, lw.mlp_gate_up, engine.norm_buf, 0, engine.proj_buf, 0); });
-                t_ffn_act += time_cb(^(id<MTLComputeCommandEncoder> enc) {
-                    [enc setComputePipelineState:engine.pso_swiglu];
-                    [enc setBuffer:engine.proj_buf offset:0 atIndex:0];
-                    [enc setBuffer:engine.ffn_act_buf offset:0 atIndex:1];
-                    [enc dispatchThreadgroups:MTLSizeMake(FFN_DIM/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-                });
+                t_ffn_gu += time_cb(^(id<MTLComputeCommandEncoder> enc) { engine.encode_ffn_gate_up(enc, lw.mlp_gate_up); });
                 t_ffn_dn += time_cb(^(id<MTLComputeCommandEncoder> enc) { engine.encode_q4_gemv(enc, lw.mlp_down, engine.ffn_act_buf, 0, engine.res_tmp_buf, 0); });
             }
             t_lm += time_cb(^(id<MTLComputeCommandEncoder> enc) { engine.encode_q4_gemv(enc, engine.hdr.embed_tokens, engine.norm_buf, 0, engine.logits_buf, 0); });
@@ -998,8 +1008,10 @@ int main(int argc, char** argv) {
             auto tp1 = std::chrono::steady_clock::now();
             double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
-            // Warmup 8 decode steps
-            for (int i = 0; i < 8; ++i) tok = engine.decode_step(tok, 0.0f, 1.0f, seed + i);
+            // Warmup 8 decode steps to prime Metal caches and clocks
+            for (int i = 0; i < 8; ++i) {
+                tok = engine.decode_step(tok, 0.0f, 1.0f, seed + i);
+            }
 
             const int N_DEC = 64;
             std::vector<double> gpu_ms(N_DEC);
@@ -1013,12 +1025,14 @@ int main(int argc, char** argv) {
             std::sort(gpu_ms.begin(), gpu_ms.end());
             double best_ms = gpu_ms.front();
             double p50_ms  = gpu_ms[N_DEC / 2];
+            double p90_ms  = gpu_ms[(N_DEC * 9) / 10];
             double tok_s   = N_DEC / dec_sec;
             double gb_per_tok = (double)engine.hdr.total_file_bytes / 1e9;
             printf("Prefill (%zu toks): %.2f ms (%.1f tok/s)\n", prompt_ids.size(), prefill_ms, prompt_ids.size() * 1000.0 / prefill_ms);
-            printf("Decode  (%d toks): avg=%.2f tok/s (eff BW ~ %.2f GB/s) | p50=%.2f ms (%.2f tok/s) | best=%.2f ms (%.2f tok/s, %.2f GB/s)\n",
+            printf("Decode  (%d toks): avg=%.2f tok/s (eff BW ~ %.2f GB/s) | p50=%.2f ms (%.2f tok/s) | p90=%.2f ms | best=%.2f ms (%.2f tok/s, %.2f GB/s)\n",
                    N_DEC, tok_s, tok_s * gb_per_tok,
                    p50_ms, 1000.0 / p50_ms,
+                   p90_ms,
                    best_ms, 1000.0 / best_ms, (1000.0 / best_ms) * gb_per_tok);
             printf("Metal currentAllocatedSize: %.2f GiB\n", (double)[device currentAllocatedSize] / (1024.0 * 1024.0 * 1024.0));
             return 0;

@@ -60,7 +60,43 @@ Inspecting Hugging Face's `modeling_qwen3_5.py` and `models/qwen3.5-4b/config.js
   - `--bench-gemv`: **19.13 GB/s** (`694.93 ms`, vs. `53.35–54.95 GB/s` when unthrottled)
   - `--bench-decode` (64 tokens): **avg 7.46 tok/s** (`p50 = 110.47 ms / 9.05 tok/s`, `best = 75.73 ms / 13.20 tok/s / 31.33 GB/s`), below the `>= 24 tok/s` M1 target.
 
-## 3. Items Not Verified in This Environment
+## 3. Phase 5: Decode Profiling, Optimization & Head-to-Head Benchmarks
+
+### 3.1 Isolated Per-Kernel Breakdown (`--profile-decode`)
+Fixing `--profile-decode` to time the active fused kernels exposed the true decode bottleneck (`107.74 ms` baseline total, `minflt = 11`, `majflt = 0`):
+- **FFN Gate/Up (`ffn_gu`, 32×)**: **55.84 ms** (`849 MB -> 15.2 GB/s`, **51.8% of total latency**) because `fused_swiglu_q4_gemv` had `sg 0` and `sg 1` reading `11.8 MB` apart per threadgroup.
+- **FFN Down (`ffn_dn`, 32×, `q4_gemv_32t`)**: `12.22 ms` (`425 MB -> 34.8 GB/s`).
+- **DeltaNet Out (`dn_out`, 24×, `q4_gemv_16t`)**: `10.44 ms` (`142 MB -> 13.6 GB/s`).
+- **Gated DeltaNet step (`dn_rec`, 24×)**: only **2.13 ms** total across all 24 layers (FP32 state preserved for numerical safety).
+- **Attention (`attn_qk + attn_dec`, 8×)**: **0.13 ms** combined.
+- **LM Head + Argmax (`248320 × 2560`)**: `6.46 ms` (`358 MB -> 55.4 GB/s`) + **0.21 ms** (`logits_argmax_p1 + p2` = `0.08–0.10 ms` post-tuning, making logit fusion unnecessary).
+
+### 3.2 Optimizations Applied
+1. **Replaced `fused_swiglu_q4_gemv` with contiguous `[18432, 2560]` `q4_gemv_8t` + vectorized `half4` `swiglu_act`** ([`src/main.mm`](../src/main.mm), [`src/shaders/gemv_fused.metal`](../src/shaders/gemv_fused.metal)):
+   - Isolated 849 MB microbenchmark measured `[18432, 2560]` `q4_gemv_8t` at **14.00 ms (`60.7 GB/s`)** vs. `23.74 ms` for split `2 × [9216, 2560]`.
+   - Cut `--profile-decode` `ffn_gu` from `55.84 ms` down to **14.60 ms (`58.2 GB/s`)**, bringing unthrottled single-token `--profile-decode` total from `107.74 ms` down to **58.22 ms** (`lm_head` at `5.72 ms / 62.5 GB/s`, `ffn_dn` at `9.26 ms / 45.9 GB/s`).
+2. **Unified `encode_q4_gemv` on `q4_gemv_8t` across all shapes**:
+   - Real `model.bin` / multi-slot benchmarks showed `q4_gemv_8t` beat `16t` and `32t` across all decode projections (`dn_qkvz [12288, 2560]`: `7.14 ms / 59.5 GB/s`; `dn_out [2560, 4096]`: `2.51 ms / 56.3 GB/s`; `ffn_dn [2560, 9216]`: `8.59 ms / 49.5 GB/s`).
+3. **Eliminated GPU Page-Table / Residency Stalls via `MTLResidencySet`**:
+   - Even with `mlock(mmap_ptr, file_size) == 0`, unpinned `newBufferWithBytesNoCopy:` suffered cold-start stalls (`warmup[0] = 170.08 ms`, `warmup[4] = 186.18 ms`) and mid-decode tail spikes (`p50 = 94.18 ms`, `p90 = 163.85 ms`, max `308.8 ms`).
+   - Attaching `weights_buf` and all pre-allocated state/scratch buffers to a macOS 15+ `MTLResidencySet` (`requestResidency` + `addResidencySet:` via dynamic Objective-C runtime dispatch) eliminated cold-start stalls (`warmup[0] = 57.63 ms`) and tightened steady-state variance (`p50 = 66.86 ms` vs `best = 63.01 ms`, `6.1%` spread in clean run).
+
+### 3.3 Post-Optimization Results & Head-to-Head vs. `llama.cpp` (Apple M1, 8 GB)
+
+All comparisons ran sequentially on the same Apple M1 MacBook Air (`8 GB` Unified Memory, macOS `27.2.1`):
+
+| Metric | Kancil (Baseline) | Kancil (Phase 5 Final) | `llama.cpp` 1.1.1 (`ggml` 1.2.0 Metal, `Qwen3.5-4B-Q4_K_M.gguf`) |
+| :--- | :--- | :--- | :--- |
+| **Model Footprint / GPU Alloc** | `2.373 GB` / `2.39 GiB` | `2.373 GB` / **`2.39 GiB`** | `2.81 GiB` (weights only) |
+| **Chat CLI (`int add`, `-n 128`, 23 gen toks)** | `9.78 tok/s` (`52.5 tok/s` pp31) | **`13.77 tok/s`** (`86.4 tok/s` pp31) | — |
+| **Raw CLI (`-n 128`, `-c 4096`, `--temp 0`)** | — | **`14.67 tok/s`** (`128 tok in 8.72 s`) | `8.47 tok/s` (`118.06 ms/tok`, `127 runs`; pp18 `52.72 tok/s`) |
+| **Microbenchmark (`--bench-decode` vs `llama-bench`)** | `7.46–8.82 tok/s` (`p50 = 94–110 ms`) | **`13.29–14.08 tok/s`** avg (`p50 = 66.86–73.38 ms`, `best = 62.80 ms / 15.92 tok/s`) | `tg64 = 5.33 ± 0.55 tok/s`, `tg128 = 4.79 ± 0.39 tok/s` (`pp32 = 36.03`, `pp256 = 58.46`) |
+| **Accuracy (`"def add(a, b):"` Top-1..4)** | `198, 317, 460, 695` | **`198, 317, 460, 695`** (exact match vs. FP16 NumPy) | — |
+
+- **Speedup over `llama.cpp`**: **1.73× faster** on raw `-n 128` CLI (`14.67` vs. `8.47 tok/s`) and **2.5×–2.8× faster** on sustained decode microbenchmarks (`13.29–14.08` vs. `4.79–5.33 tok/s`) while using **~430 MiB less memory** (`2.39 GiB` total GPU allocation vs. `2.81 GiB` GGUF weights alone).
+- **`sglang` status on this host**: Standard `pip install sglang` fails dependency resolution on macOS arm64 (pulls CUDA `flashinfer_python` / `flashinfer_cubin` and `apache-tvm-ffi` source builds fail); SGLang's official Apple Silicon MLX backend (`SGLANG_USE_MLX=1` + `sgl-kernel` AOT Metal kernels) requires full Xcode (`/Applications/Xcode.app` + `xcrun -sdk macosx metal`), which is unavailable on this Command Line Tools-only (`/Library/Developer/CommandLineTools`) machine.
+
+## 4. Remaining Gaps & Items Not Verified in This Environment
+- **Target `>= 24 tok/s` on M1**: Achieved `13.29–15.92 tok/s` sustained end-to-end (`58.22 ms` / `17.2 tok/s` isolated `--profile-decode` sum), beating `llama.cpp` cleanly while remaining short of the idealized `24 tok/s` (`41.6 ms/tok`) goal due to live 8 GB desktop contention (`StorageManagementService`, compressed memory) and fanless M1 thermal throttling limiting realized multi-pass DRAM bandwidth to `~32–42 GB/s` (vs. `60–62.5 GB/s` peak on single dispatches).
 - **MacBook Air M3 benchmarks**: M3 hardware was not available.
 - **Xcode Instruments (Metal System Trace)**: `xcrun` / Xcode are absent on this CommandLineTools-only system.
-- **`llama.cpp` (`Q4_K_M`) comparison**: `llama-cli` is not installed on this machine.
