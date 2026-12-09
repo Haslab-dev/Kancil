@@ -38,30 +38,60 @@ kernel void rmsnorm_f16(
     const uint k4 = p.K >> 2;
 
     float ssq = 0.0f;
-    if (p.add_residual) {
-        for (uint i = tid; i < k4; i += 256) {
-            float4 v = float4(hidden[i]) + float4(res_in[i]);
-            hidden[i] = half4(v);
-            ssq += dot(v, v);
+    if (k4 <= 768) {
+        float4 v_reg[3];
+        if (p.add_residual) {
+            for (uint iter = 0, i = tid; i < k4; ++iter, i += 256) {
+                float4 v = float4(hidden[i]) + float4(res_in[i]);
+                hidden[i] = half4(v);
+                v_reg[iter] = v;
+                ssq += dot(v, v);
+            }
+        } else {
+            for (uint iter = 0, i = tid; i < k4; ++iter, i += 256) {
+                float4 v = float4(hidden[i]);
+                v_reg[iter] = v;
+                ssq += dot(v, v);
+            }
+        }
+
+        ssq = simd_sum(ssq);
+        if (lane_id == 0) tg_sum[sg_id] = ssq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float total_sq = 0.0f;
+        for (uint s = 0; s < 8; ++s) total_sq += tg_sum[s];
+        float inv_rms = rsqrt(total_sq / float(p.K) + p.eps);
+
+        for (uint iter = 0, i = tid; i < k4; ++iter, i += 256) {
+            out[i] = half4(v_reg[iter] * inv_rms * (1.0f + float4(norm_w[i])));
         }
     } else {
-        for (uint i = tid; i < k4; i += 256) {
-            float4 v = float4(hidden[i]);
-            ssq += dot(v, v);
+        if (p.add_residual) {
+            for (uint i = tid; i < k4; i += 256) {
+                float4 v = float4(hidden[i]) + float4(res_in[i]);
+                hidden[i] = half4(v);
+                ssq += dot(v, v);
+            }
+        } else {
+            for (uint i = tid; i < k4; i += 256) {
+                float4 v = float4(hidden[i]);
+                ssq += dot(v, v);
+            }
         }
-    }
 
-    ssq = simd_sum(ssq);
-    if (lane_id == 0) tg_sum[sg_id] = ssq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        ssq = simd_sum(ssq);
+        if (lane_id == 0) tg_sum[sg_id] = ssq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float total_sq = 0.0f;
-    for (uint s = 0; s < 8; ++s) total_sq += tg_sum[s];
-    float inv_rms = rsqrt(total_sq / float(p.K) + p.eps);
+        float total_sq = 0.0f;
+        for (uint s = 0; s < 8; ++s) total_sq += tg_sum[s];
+        float inv_rms = rsqrt(total_sq / float(p.K) + p.eps);
 
-    for (uint i = tid; i < k4; i += 256) {
-        float4 v = float4(hidden[i]) * inv_rms * (1.0f + float4(norm_w[i]));
-        out[i] = half4(v);
+        for (uint i = tid; i < k4; i += 256) {
+            float4 v = float4(hidden[i]) * inv_rms * (1.0f + float4(norm_w[i]));
+            out[i] = half4(v);
+        }
     }
 }
 

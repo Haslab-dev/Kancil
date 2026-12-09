@@ -54,7 +54,7 @@
 #define Q4_GROUP_SIZE       32
 #define Q4_WEIGHTS_PER_U32  8
 #define ALIGN_BYTES         128
-#define MAX_CTX_LEN         4096
+#define MAX_CTX_LEN         16384
 
 // Sampling defaults
 #define DEFAULT_MAX_TOKENS  512

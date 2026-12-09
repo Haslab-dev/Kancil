@@ -98,5 +98,37 @@ All comparisons ran sequentially on the same Apple M1 MacBook Air (`8 GB` Unifie
 
 ## 4. Remaining Gaps & Items Not Verified in This Environment
 - **Target `>= 24 tok/s` on M1**: Achieved `13.29–15.92 tok/s` sustained end-to-end (`58.22 ms` / `17.2 tok/s` isolated `--profile-decode` sum), beating `llama.cpp` cleanly while remaining short of the idealized `24 tok/s` (`41.6 ms/tok`) goal due to live 8 GB desktop contention (`StorageManagementService`, compressed memory) and fanless M1 thermal throttling limiting realized multi-pass DRAM bandwidth to `~32–42 GB/s` (vs. `60–62.5 GB/s` peak on single dispatches).
-- **MacBook Air M3 benchmarks**: M3 hardware was not available.
+- **Apple M3 benchmarks**: Verified on Apple M3 (8 GB); see Section 5 below.
 - **Xcode Instruments (Metal System Trace)**: `xcrun` / Xcode are absent on this CommandLineTools-only system.
+
+---
+
+## 5. Apple M3 (8 GB) Empirical Benchmarks
+
+Measured on **Apple M3 (8 GB Unified Memory, macOS `26.3`, `Apple clang version 17.0.0`)** with zero code changes (`models/model.bin` packed in **47.3 s** to `2,372,782,464` bytes / **2.373 GB** / **2.210 GiB**, total GPU allocation **2.39 GiB** / `2446.39 MiB`).
+
+| Benchmark / Run | Apple M1 (8 GB, Phase 5) | Apple M3 (8 GB) |
+| :--- | :--- | :--- |
+| **`--bench-gemv` (`[9216, 2560]` × 1000)** | `54.95 GB/s` | **`83.25 GB/s` wall / `83.53 GB/s` GPU** (`159.70 ms` / `159.16 ms`, `max_diff = 0.000108`) |
+| **Chat CLI (`int add`, `-n 128`, 31 pp / 23 gen)** | `86.4 tok/s` pp31 \| `13.77 tok/s` decode | **`144.1 tok/s` pp31 (`215.1 ms`) \| `32.15 tok/s` decode (`0.72 s`)** |
+| **`--bench-decode` (64 toks)** | `13.29–14.08 tok/s` avg (`p50 = 66.86–73.38 ms`, `best = 62.80 ms / 15.92 tok/s`) | **`32.50 tok/s` avg (`77.11 GB/s`)** \| `p50 = 29.50 ms` (**`33.90 tok/s`**) \| `p90 = 32.86 ms` \| `best = 27.90 ms` (**`35.85 tok/s`**, `85.06 GB/s`) |
+| **`--bench-decode` Prefill (10 toks)** | — | **`63.4 tok/s`** (`157.83 ms`) |
+| **`--profile-decode` (1 tok isolated GPU sum)** | `58.22 ms` (`17.2 tok/s`) | **`32.28 ms` (`~31.0 tok/s`)**, `minflt=12`, `majflt=0` |
+
+### M3 `--profile-decode` Per-Kernel Breakdown (`32.28 ms` total)
+- `ffn_gu (32x)`: `9.84 ms` (`849 MB -> 86.3 GB/s`)
+- `ffn_dn (32x)`: `5.05 ms` (`425 MB -> 84.0 GB/s`)
+- `dn_qkvz (24x)`: `4.91 ms` (`425 MB -> 86.4 GB/s`)
+- `lm_head (1x)`: `4.28 ms` (`358 MB -> 83.6 GB/s`)
+- `rmsnorm (64x)`: `2.62 ms`
+- `dn_out (24x)`: `2.34 ms` (`142 MB -> 60.6 GB/s`)
+- `attn_qkv (8x)`: `1.38 ms` (`118 MB -> 85.5 GB/s`)
+- `dn_rec (24x)`: `0.93 ms`
+- `attn_o (8x)`: `0.62 ms` (`47 MB -> 76.1 GB/s`)
+- `dn_ab (24x)`: `0.23 ms`
+- `attn_qk (8x)` + `attn_dec (8x)` + `argmax (1x)`: `0.03 ms` each (`0.09 ms` combined)
+
+### M3 Post-Autotune & `rmsnorm_f16` Optimization
+- **Startup multi-layer GEMV autotune** ([`src/main.mm`](../src/main.mm)): Automatically selected `16t` for `2560×4096` and `2560×9216` on M3 (preserving `8t` safety on M1 without hardcoding), lifting `dn_out` to `2.25 ms` (`62.9 GB/s`), `attn_o` to `0.58 ms` (`81.5 GB/s`), and `ffn_dn` to `4.94 ms` (`86.0 GB/s`).
+- **`rmsnorm_f16` register caching** ([`src/shaders/gemv_fused.metal`](../src/shaders/gemv_fused.metal)): Cached up to 3 `float4` vectors per thread in `v_reg[3]` (`k4 <= 768`), eliminating the second global read of `hidden` (`0.31 ms` across 64 dispatches).
+- **Result**: Chat CLI `decode = 32.72 tok/s` (`prefill = 167.3 tok/s`), `--bench-decode` `avg = 32.34 tok/s` (`p90 = 32.55 ms`, `best = 27.89 ms / 35.86 tok/s / 85.09 GB/s`) — right at the M3 Q4_0 memory-bandwidth ceiling (~36 tok/s). Breaking past ~36 tok/s requires **MTP (`mtp.*`) speculative decoding** or smaller bit-width quantization.

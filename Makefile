@@ -9,7 +9,7 @@ SRCS = src/main.mm src/tokenizer.cpp
 
 all: $(TARGET)
 
-$(TARGET): $(SRCS) src/config.h src/tokenizer.h
+$(TARGET): $(SRCS) src/config.h src/server.h src/tokenizer.h
 	$(CXX) $(CXXFLAGS) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
 bench: $(TARGET)

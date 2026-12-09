@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "config.h"
+#include "server.h"
 #include "tokenizer.h"
 
 static constexpr uint32_t PREFILL_CHUNK = 64;
@@ -247,6 +248,8 @@ struct QwenEngine {
     size_t total_gpu_bytes = 0;
     uint32_t cur_pos = 0;
     double last_gpu_ms = 0.0;
+    uint32_t gemv_2560_4096_threads = 8;
+    uint32_t gemv_2560_9216_threads = 8;
     id residency_set = nil;
 
     ~QwenEngine() {
@@ -383,7 +386,56 @@ struct QwenEngine {
         }
 
         reset_state();
+        std::vector<Q4TensorDesc> dn_out_descs, mlp_dn_descs;
+        for (uint32_t l = 0; l < NUM_LAYERS; ++l) {
+            if (!hdr.layers[l].is_full_attn && dn_out_descs.size() < 8) dn_out_descs.push_back(hdr.layers[l].dn_out_proj);
+            if (mlp_dn_descs.size() < 8) mlp_dn_descs.push_back(hdr.layers[l].mlp_down);
+        }
+        gemv_2560_4096_threads = autotune_gemv_shape(dn_out_descs, attn_in_buf, res_tmp_buf);
+        gemv_2560_9216_threads = autotune_gemv_shape(mlp_dn_descs, ffn_act_buf, res_tmp_buf);
         return true;
+    }
+
+    uint32_t autotune_gemv_shape(const std::vector<Q4TensorDesc>& ws, id<MTLBuffer> x, id<MTLBuffer> y) const {
+        if (ws.empty()) return 8;
+        const uint32_t M = ws[0].rows;
+        const uint32_t K = ws[0].cols;
+        const uint32_t candidates[3] = {8, 16, 32};
+        id<MTLComputePipelineState> psos[3] = {pso_gemv_8t, pso_gemv_16t, pso_gemv_32t};
+        const uint32_t rows_per_tg[3] = {8, 4, 2};
+        uint32_t best_t = 8;
+        double best_ms = 1e9;
+
+        for (int c = 0; c < 3; ++c) {
+            for (int pass = 0; pass < 2; ++pass) {
+                size_t count = (pass == 0) ? 1 : ws.size();
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:psos[c]];
+                [enc setBuffer:x offset:0 atIndex:2];
+                [enc setBuffer:y offset:0 atIndex:3];
+                [enc setBytes:&M length:sizeof(M) atIndex:4];
+                [enc setBytes:&K length:sizeof(K) atIndex:5];
+                MTLSize grid = MTLSizeMake((M + rows_per_tg[c] - 1) / rows_per_tg[c], 1, 1);
+                MTLSize tg   = MTLSizeMake(64, 1, 1);
+                for (size_t r = 0; r < count; ++r) {
+                    [enc setBuffer:weights_buf offset:ws[r].q_offset atIndex:0];
+                    [enc setBuffer:weights_buf offset:ws[r].s_offset atIndex:1];
+                    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+                }
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (pass == 1) {
+                    double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                    if (ms < best_ms) {
+                        best_ms = ms;
+                        best_t = candidates[c];
+                    }
+                }
+            }
+        }
+        return best_t;
     }
 
     void reset_state() {
@@ -396,8 +448,21 @@ struct QwenEngine {
                         id<MTLBuffer> x, uint64_t x_off, id<MTLBuffer> y, uint64_t y_off) const {
         const uint32_t M = w.rows;
         const uint32_t K = w.cols;
-        const uint32_t rows_per_tg = 8;
-        [enc setComputePipelineState:pso_gemv_8t];
+        uint32_t threads_per_row = 8;
+        if (M == HIDDEN_DIM && K == DN_VAL_DIM) threads_per_row = gemv_2560_4096_threads;
+        else if (M == HIDDEN_DIM && K == FFN_DIM) threads_per_row = gemv_2560_9216_threads;
+
+        id<MTLComputePipelineState> pso = pso_gemv_8t;
+        uint32_t rows_per_tg = 8;
+        if (threads_per_row == 16) {
+            pso = pso_gemv_16t;
+            rows_per_tg = 4;
+        } else if (threads_per_row == 32) {
+            pso = pso_gemv_32t;
+            rows_per_tg = 2;
+        }
+
+        [enc setComputePipelineState:pso];
         [enc setBuffer:weights_buf offset:w.q_offset atIndex:0];
         [enc setBuffer:weights_buf offset:w.s_offset atIndex:1];
         [enc setBuffer:x offset:x_off atIndex:2];
@@ -797,6 +862,9 @@ int main(int argc, char** argv) {
         bool dump_logits = false;
         bool raw_mode = false;
         bool enable_thinking = false;
+        bool serve_mode = false;
+        std::string bind_host  = "127.0.0.1";
+        int bind_port          = 8080;
         std::string model_path = "models/qwen3.5-4b/model.bin";
         std::string tok_path   = "models/qwen3.5-4b/tokenizer.json";
         std::string prompt     = "Write a fast C++ implementation of binary search.";
@@ -812,6 +880,9 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--dump-logits") == 0) dump_logits = true;
             else if (strcmp(argv[i], "--raw") == 0) raw_mode = true;
             else if (strcmp(argv[i], "--think") == 0) enable_thinking = true;
+            else if (strcmp(argv[i], "--serve") == 0) serve_mode = true;
+            else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) bind_host = argv[++i];
+            else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) bind_port = atoi(argv[++i]);
             else if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--model") == 0) && i + 1 < argc) model_path = argv[++i];
             else if ((strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--tokenizer") == 0) && i + 1 < argc) tok_path = argv[++i];
             else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--prompt") == 0) && i + 1 < argc) prompt = argv[++i];
@@ -849,6 +920,10 @@ int main(int argc, char** argv) {
         if (!engine.init(model_path, device, queue, lib)) {
             fprintf(stderr, "Failed to initialize QwenEngine from %s\n", model_path.c_str());
             return 1;
+        }
+
+        if (serve_mode) {
+            return kancil_http::run_openai_server(engine, tokenizer, bind_host, bind_port);
         }
 
         fprintf(stderr, "Loaded %s on %s | GPU memory: %.2f GiB (%.2f GB) | Allocated current: %.2f MiB\n",
@@ -979,7 +1054,8 @@ int main(int argc, char** argv) {
             });
             getrusage(RUSAGE_SELF, &r1);
             double sum = t_norm+t_dn_qkvz+t_dn_ab+t_dn_conv+t_dn_rec+t_dn_out+t_at_qkv+t_at_qk+t_at_dec+t_at_o+t_ffn_gu+t_ffn_act+t_ffn_dn+t_lm+t_arg;
-            printf("=== Decode Profile (1 token, isolated GPU kernel times) ===\n");
+            printf("=== Decode Profile (1 token, isolated GPU kernel times; 2560x4096=%ut, 2560x9216=%ut) ===\n",
+                   engine.gemv_2560_4096_threads, engine.gemv_2560_9216_threads);
             printf("  rmsnorm (64x)  : %6.2f ms\n", t_norm);
             printf("  dn_qkvz (24x)  : %6.2f ms (425 MB -> %.1f GB/s)\n", t_dn_qkvz, 424.67 / t_dn_qkvz);
             printf("  dn_ab   (24x)  : %6.2f ms\n", t_dn_ab);
